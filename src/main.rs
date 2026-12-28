@@ -6,8 +6,9 @@ use serde_json::Value;
 use std::{
     error::Error,
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     path::PathBuf,
+    process::{Command as ProcessCommand, Stdio},
     time::Duration,
 };
 use url::Url;
@@ -224,14 +225,85 @@ fn dispatch_url(args: &CreateArgs) -> Result<Url> {
     Ok(url)
 }
 
-fn create(args: CreateArgs) -> Result<()> {
-    let url = dispatch_url(&args)?;
-    println!("{url}");
-    if !args.no_open {
-        eprintln!("Opening SimBrief. Sign in if needed, review the options, then generate the plan.");
-        webbrowser::open(url.as_str())?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkAction {
+    Open,
+    Copy,
+    Print,
+}
+
+fn link_action(input: &str) -> std::result::Result<LinkAction, String> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "open" | "o" => Ok(LinkAction::Open),
+        "copy" | "c" => Ok(LinkAction::Copy),
+        "print" | "p" => Ok(LinkAction::Print),
+        _ => Err("expected open, copy or print".into()),
+    }
+}
+
+fn copy_with(program: &str, args: &[&str], text: &str) -> Result<()> {
+    let mut child = ProcessCommand::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Close stdin before waiting; clipboard tools read until EOF.
+    let written = child.stdin.take().expect("piped stdin").write_all(text.as_bytes());
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(format!("{program} exited with {status}").into());
     }
     Ok(())
+}
+
+fn copy_link(text: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    return copy_with("clip.exe", &[], text);
+
+    #[cfg(target_os = "macos")]
+    return copy_with("pbcopy", &[], text);
+
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && copy_with("wl-copy", &[], text).is_ok()
+        {
+            return Ok(());
+        }
+        if copy_with("xclip", &["-selection", "clipboard"], text).is_ok()
+            || copy_with("xsel", &["--clipboard", "--input"], text).is_ok()
+        {
+            return Ok(());
+        }
+        Err("clipboard unavailable; install wl-clipboard (Wayland) or xclip/xsel (X11) and run in a graphical session".into())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    Err("clipboard copying is not supported on this platform".into())
+}
+
+fn output_link(url: &Url, action: LinkAction) -> Result<()> {
+    // Perform the action using the URL itself, not the terminal's rendered line.
+    let result: Result<()> = match action {
+        LinkAction::Open => {
+            eprintln!("Opening SimBrief. Sign in if needed, review the options, then generate the plan.");
+            webbrowser::open(url.as_str()).map_err(Into::into)
+        }
+        LinkAction::Copy => copy_link(url.as_str()).map(|()| {
+            eprintln!("Link copied to clipboard.");
+        }),
+        LinkAction::Print => Ok(()),
+    };
+    // Always print the clean URL, including if opening/copying failed.
+    println!("{url}");
+    result
+}
+
+fn create(args: CreateArgs) -> Result<()> {
+    let action = if args.no_open { LinkAction::Print } else { LinkAction::Open };
+    output_link(&dispatch_url(&args)?, action)
 }
 
 fn fetch_url(username: Option<&str>, pilot_id: Option<&str>) -> Result<Url> {
@@ -387,7 +459,16 @@ fn interactive(no_open: bool, plain: bool) -> Result<()> {
     let fl = terminal.validated("Flight level (blank for SimBrief defaults)", Some(""), false, |s| {
         if s.is_empty() { Ok(None) } else { flight_level(s).map(Some) }
     })?;
-    create(CreateArgs {
+    let action = if no_open {
+        LinkAction::Print
+    } else if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        terminal.validated("Link action (open/copy/print)", Some("open"), false, link_action)?
+    } else {
+        LinkAction::Open
+    };
+    // Release the readline editor before launching a browser or printing the URL.
+    drop(terminal);
+    let args = CreateArgs {
         origin, destination, aircraft, units,
         route: if route.is_empty() { None } else { Some(route) },
         alternate,
@@ -398,7 +479,8 @@ fn interactive(no_open: bool, plain: bool) -> Result<()> {
         callsign: None,
         passengers: None,
         no_open,
-    })
+    };
+    output_link(&dispatch_url(&args)?, action)
 }
 
 fn run() -> Result<()> {
@@ -484,6 +566,40 @@ mod tests {
         assert_eq!(flight_level("FL340").unwrap(), 340);
         assert!(departure_time("24:00").is_err());
         assert!(departure_time("08:05").is_ok());
+    }
+
+    #[test]
+    fn link_actions_accept_full_names_and_shortcuts() {
+        assert_eq!(link_action("open").unwrap(), LinkAction::Open);
+        assert_eq!(link_action(" O ").unwrap(), LinkAction::Open);
+        assert_eq!(link_action("copy").unwrap(), LinkAction::Copy);
+        assert_eq!(link_action("C").unwrap(), LinkAction::Copy);
+        assert_eq!(link_action("print").unwrap(), LinkAction::Print);
+        assert_eq!(link_action("p").unwrap(), LinkAction::Print);
+        assert!(link_action("invalid").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_command_receives_exact_url_without_newline() {
+        let url = "https://example.com/?orig=UUEE&dest=LTAI&altn=LTBJ";
+        // The sentinel prevents shell command substitution from stripping a trailing newline.
+        copy_with(
+            "sh",
+            &["-c", r#"test "$(cat; printf x)" = "$1"x"#, "sh", url],
+            url,
+        ).unwrap();
+    }
+
+    #[test]
+    fn dispatch_link_has_no_terminal_padding() {
+        let cli = Cli::try_parse_from([
+            "simbrief", "create", "UUEE", "LTAI", "--alternate", "LTBJ", "--no-open",
+        ]).unwrap();
+        let Command::Create(args) = cli.command else { panic!("wrong command") };
+        let url = dispatch_url(&args).unwrap();
+        assert_eq!(url.as_str(), "https://dispatch.simbrief.com/options/custom?orig=UUEE&dest=LTAI&type=A320&units=KGS&altn=LTBJ");
+        assert!(!url.as_str().chars().any(char::is_whitespace));
     }
 
     #[test]

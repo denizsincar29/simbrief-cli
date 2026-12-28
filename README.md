@@ -46,6 +46,13 @@ simbrief interactive
 
 The first command launches an officially supported SimBrief dispatch link. Sign in if necessary and generate the flight in your browser. The second prints the link instead. Omitting route, alternate or flight level leaves them to SimBrief. This program does not generate an OFP by itself and does not ask for your Navigraph credentials.
 
+In interactive mode, the final prompt is `Link action (open/copy/print) [open]`:
+- Enter or `o`: open the default browser.
+- `c`: copy the exact URL to the system clipboard, without spaces, terminal padding or a newline.
+- `p`: print the URL and exit without opening a browser.
+
+Clipboard copying uses the built-in Windows `clip.exe` or macOS `pbcopy`. On Linux, install `wl-clipboard` for Wayland or `xclip`/`xsel` for X11. If copying or browser launching fails, the URL is still printed and an error is reported. Use `simbrief interactive --no-open` to skip the final prompt and only print the link. Redirected input retains the existing non-interactive behavior and does not ask for a link action.
+
 Run `simbrief create --help` for the additional options.
 
 ## Retrieve and read a generated plan
